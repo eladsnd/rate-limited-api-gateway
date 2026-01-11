@@ -19,35 +19,53 @@ await redisClient.connect();
 console.log('Connected to Redis');
 
 // Rate Limit Config
-const RATE_LIMIT_WINDOW = 60; // 1 minute
-const MAX_REQUESTS = 5; // allow 5 requests per window
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 60 seconds in milliseconds
+const MAX_REQUESTS = 5;
 
 // Rate Limiting Middleware
 const rateLimiter = async (req: Request, res: Response, next: NextFunction) => {
-    // For this simple version, we use the IP address as the client ID
     const clientId = req.ip || 'anonymous';
     const key = `rate-limit:${clientId}`;
+    const now = Date.now();
+    const windowStart = now - RATE_LIMIT_WINDOW_MS;
 
     try {
-        const currentRequests = await redisClient.incr(key);
+        // Multi/Transaction to ensure atomicity
+        const pipeline = redisClient.multi();
 
-        if (currentRequests === 1) {
-            // First request in the window, set expiry
-            await redisClient.expire(key, RATE_LIMIT_WINDOW);
-        }
+        // 1. Remove old requests outside the current window
+        pipeline.zRemRangeByScore(key, 0, windowStart);
 
-        if (currentRequests > MAX_REQUESTS) {
+        // 2. Count remaining requests in the window
+        pipeline.zCard(key);
+
+        // 3. Add current request timestamp
+        pipeline.zAdd(key, { score: now, value: now.toString() + Math.random() });
+
+        // 4. Update expiry (optional but good for cleanup)
+        pipeline.expire(key, Math.ceil(RATE_LIMIT_WINDOW_MS / 1000));
+
+        const results = await pipeline.exec();
+
+        // results[1] is the output of ZCARD (the count before adding the current one)
+        const requestCount = results[1] as unknown as number;
+
+        // Set headers for transparency
+        res.setHeader('X-RateLimit-Limit', MAX_REQUESTS);
+        res.setHeader('X-RateLimit-Remaining', Math.max(0, MAX_REQUESTS - (requestCount + 1)));
+        res.setHeader('X-RateLimit-Reset', Math.ceil((now + RATE_LIMIT_WINDOW_MS) / 1000));
+
+        if (requestCount >= MAX_REQUESTS) {
+            console.log(`[RateLimit] Blocked ${clientId} - Count: ${requestCount + 1}`);
             return res.status(429).json({
                 error: 'Too Many Requests',
-                message: `You have exceeded the ${MAX_REQUESTS} requests per minute limit.`,
-                retryAfter: await redisClient.ttl(key)
+                message: `You've used ${requestCount + 1} requests in the last 60s. Limit is ${MAX_REQUESTS}.`,
             });
         }
 
         next();
     } catch (err) {
         console.error('Rate limiting error:', err);
-        // Fail open: let the request through if Redis fails
         next();
     }
 };
@@ -70,6 +88,6 @@ app.use('/', createProxyMiddleware({
 } as Options));
 
 app.listen(PORT, () => {
-    console.log(`Rate-Limited API Gateway (Phase 2) running at http://localhost:${PORT}`);
+    console.log(`Rate-Limited API Gateway (Phase 3) running at http://localhost:${PORT}`);
     console.log(`Proxying requests to: ${TARGET_API}`);
 });
